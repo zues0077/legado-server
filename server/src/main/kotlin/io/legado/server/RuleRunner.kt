@@ -1760,9 +1760,6 @@ class RuleRunner(
      * kotlinx.serialization.json.JsonLiteral is not a JsonObject`（实测生产 3 条 ERR 就是这个）。
      * 所有 JSON 取值点必须经这里（或 `as? JsonObject`）判空，绝不让它冒到规则执行层。
      */
-    internal fun parseJsonObjectOrNull(text: String): JsonObject? =
-        runCatching { Json.parseToJsonElement(text) as? JsonObject }.getOrNull()
-
     private fun String.objectValueOrNull(): JsonObject? = parseJsonObjectOrNull(this)
     private fun String.objectValue(): JsonObject = parseJsonObjectOrNull(this) ?: throw RuleExecutionException("规则内容不是 JSON 对象")
     private fun JsonObject.objectValue(key: String): JsonObject? = get(key) as? JsonObject
@@ -1901,6 +1898,17 @@ internal fun normalizeJsonPath(raw: String): String {
         else -> "$." + path
     }
 }
+
+/**
+ * 把 JSON 文本解析成 `JsonObject`，**解析失败或顶层不是对象时返回 null**。
+ *
+ * 不能用 `Json.parseToJsonElement(s).jsonObject`：`jsonObject` 对非对象（字符串/数字/数组/
+ * 宽松模式解析出的裸字面量）抛的是 `SerializationException: Element class
+ * kotlinx.serialization.json.JsonLiteral is not a JsonObject`（实测生产 3 条 ERR 就是这个）。
+ * 所有 JSON 取值点必须经这里（或 `as? JsonObject`）判空，绝不让它冒到规则执行层。
+ */
+internal fun parseJsonObjectOrNull(text: String): JsonObject? =
+    runCatching { Json.parseToJsonElement(text) as? JsonObject }.getOrNull()
 
 /**
  * 判断一段规则串是不是 JSONPath（而不是 HTML/CSS 选择器或含中文/换行的字面量模板）。

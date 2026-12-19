@@ -22,6 +22,7 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
@@ -3847,7 +3848,17 @@ internal suspend fun hubCheckOneSource(
         )
     }
     val startedNs = System.nanoTime()
-    val outcome = searchSourceOutcome(runner, record.json, keyword, timeoutMs)
+    // `withTimeout` 抛的是 TimeoutCancellationException（CancellationException 的子类），
+    // `searchSourceOutcome` 会把它原样抛出来——单源超时是常态（慢站），不能让它冒成 500。
+    val outcome = try {
+        searchSourceOutcome(runner, record.json, keyword, timeoutMs)
+    } catch (timeout: TimeoutCancellationException) {
+        SearchSourceOutcome(
+            results = emptyList(),
+            failed = true,
+            error = RuleExecutionException("请求超时（${timeoutMs}ms）"),
+        )
+    }
     val latencyMs = (System.nanoTime() - startedNs) / 1_000_000
     return when {
         outcome.results.isNotEmpty() -> HubCheckItem(
@@ -3913,6 +3924,7 @@ internal fun classifyHubCheckError(error: Throwable?): String {
             message.contains("sslhandshake") || message.contains("sslhandshakeexception") ||
             message.contains("unknownhost") || message.contains("无法解析 书源 域名") ||
             message.contains("connection reset") ||
+            message.contains("header parser received no bytes") ||
             (message.contains("connect") && message.contains("refused")) ||
             message.contains("certificate") || message.contains("pkix") ||
             typeName.contains("timeout") || typeName.contains("ssl") ||
@@ -3936,6 +3948,7 @@ internal fun classifyHubCheckError(error: Throwable?): String {
         message.contains("selectorparseexception") || message.contains("could not parse query") ||
             message.contains("选择器") || message.contains("jsonpath") ||
             message.contains("invalid path") || message.contains("parse") -> "parse_query"
+        // 8) 书源未配置搜索规则（纯发现型源）：不是站点坏，归 other 由 hub 侧按弱信号处理
         else -> "other"
     }
 }
