@@ -62,6 +62,14 @@ fun Application.legadoApplication(
      * 这些只在网络边界上才成立的校验，必须能注入上游字节，否则只能造假绿。
      */
     injectedImageFetcher: MangaImageFetcher? = null,
+    /**
+     * 测试注入接缝：替换**规则执行器**（`POST /api/sources/hub-check`、调试等路由用它跑书源）。
+     *
+     * 默认 null ⇒ 真实构造 `RuleRunner(database = database, defaultHeaders = config.defaultHeaders)`。
+     * 契约级测试（如 `HubCheckRouteTest`）需要「某源必抛错 / 某源有结果 / 某源 0 结果」三种确定性，
+     * 走真实网络只会得到不稳定结果且互相干扰；注入后**不触网**即可覆盖路由的分类契约。
+     */
+    injectedRunner: RuleRunner? = null,
 ) {
     val database = Database(config.databaseSpec())
     database.initialize(config.initialAdminPassword)
@@ -81,7 +89,8 @@ fun Application.legadoApplication(
     )
     val auth = AuthService(database, config.secureCookies)
     val subscriptions = SubscriptionService(database) { message -> log.info(message) }
-    val runner = RuleRunner(database = database, defaultHeaders = config.defaultHeaders)
+    val runner = (injectedRunner ?: RuleRunner(database = database, defaultHeaders = config.defaultHeaders))
+        .also { if (it.database == null) it.database = database }
     // 图片抓取的**唯一收口**（漫画与小说正文插图共用）：书源 header + 章节页 Referer + Cookie、
     // 全局限流、gzip 魔数解压、单图体积上限、SSRF 防护都在这里（见 MangaImageFetcher 的说明）。
     // ⚠️ 必须用具名参数：`log` 不是最后一个参数（后面还有测试注入接缝），

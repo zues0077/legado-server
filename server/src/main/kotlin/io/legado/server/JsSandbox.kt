@@ -4,6 +4,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import org.jsoup.Jsoup
 import org.mozilla.javascript.BaseFunction
 import org.mozilla.javascript.ClassShutter
 import org.mozilla.javascript.Context
@@ -118,6 +119,23 @@ class JsSandbox(private val runner: RuleRunner? = null) {
             // 整个 with 块就能正常完成函数定义，后续登录动作才可能执行。
             ScriptableObject.putProperty(scope, "JavaImporter", createJavaImporterStub(scope))
 
+            // 部分书源 jsLib 直接引用 `cache`（Legado 的 CacheManager：缓存 JS 抓到的中间值，
+            // 如签名密钥/分页游标）。旧沙箱没注入 ⇒ `ReferenceError: "cache" is not defined`
+            // （实测生产 224 条 ERR 里出现过）。
+            // 这里给一个**进程内私有、有上限**的 KV 实现（语义与 Legado CacheManager.put/get 一致），
+            // 不做磁盘持久化也不跨书源共享 —— 缓存只是加速用的中间态，丢了最多重算，
+            // 绝不能让它成为跨书源数据泄漏面。
+            ScriptableObject.putProperty(scope, "cache", createCacheBridge(scope))
+
+            // `Packages.*` / `org.jsoup.*`：Legado 的 Rhino 会把 Java 包挂成全局对象，
+            // 部分源在 jsLib 里写 `org.jsoup.Jsoup.parse(html)` 或 `Packages.org.jsoup.Jsoup`。
+            // 沙箱禁用了 Java 反射（安全红线），所以只暴露**只读**的 Jsoup 解析入口：
+            // 能解析 HTML、能取 text/attr/select 结果，但拿不到任何 Java 类/反射/IO 能力。
+            // 未覆盖的 Java 命名空间（如 `java.io.File`）一律返回 undefined（保持 ReferenceError 如初，
+            // 绝不伪造能力 —— 见 AGENTS.md「缺失的沙箱 API 严禁张冠李戴补别名」）。
+            ScriptableObject.putProperty(scope, "org", createJsoupNamespace(scope))
+            ScriptableObject.putProperty(scope, "Packages", createPackagesNamespace(scope))
+
             // Inject 'source' and 'cookie' bridge objects if sourceId is available
             val sourceId = context?.sourceId ?: bindings["sourceId"]?.toString() ?: bindings["baseUrl"]?.toString() ?: bindings["bookSourceUrl"]?.toString()
             if (!sourceId.isNullOrBlank()) {
@@ -168,6 +186,9 @@ class JsSandbox(private val runner: RuleRunner? = null) {
         private set
 
     companion object {
+        /** `cache` 桥接对象的内存条目上限（超出按插入顺序淘汰最旧项）。 */
+        private const val CACHE_BRIDGE_MAX_ENTRIES = 512
+
         /**
          * 判断脚本是否存在**顶层** `return`。
          *
@@ -382,12 +403,167 @@ class JsSandbox(private val runner: RuleRunner? = null) {
             call(cx, s, s, args) as Scriptable
     }
 
-    private fun jsValueToString(context: Context, scope: Scriptable, value: Any?): String? = when (value) {        null, Context.getUndefinedValue() -> null
+    /**
+     * `cache` 桥接对象（Legado `CacheManager` 的内存子集：`put/get/delete/putMemory/getFromMemory/deleteMemory`）。
+     *
+     * 为什么可以给：书源 JS 用它是为了在多次规则求值之间缓存**自己算出来的中间值**
+     * （签名密钥、分页 token），不是数据通道；缺失会直接 `ReferenceError`。
+     *
+     * 为什么这么给（而不是照抄 Legado 的落盘 + 50MB LRU）：
+     * - 这是**每个 JsSandbox 实例私有**的会话内存储（`sessionStore`），不落盘、不跨书源；
+     * - 容量有硬上限（[CACHE_BRIDGE_MAX_ENTRIES]），超限按插入顺序淘汰最旧项；
+     * - 因此「缓存」只在本请求/本进程生命周期内有效，失效只是重算，不会污染持久数据。
+     */
+    private fun createCacheBridge(scope: Scriptable): NativeObject = NativeObject().also { api ->
+        api.parentScope = scope
+        val store = java.util.concurrent.ConcurrentHashMap<String, Any>()
+        val order = java.util.concurrent.ConcurrentLinkedQueue<String>()
+
+        fun putValue(key: String, value: Any?) {
+            if (value == null) return
+            if (!store.containsKey(key) && order.size >= CACHE_BRIDGE_MAX_ENTRIES) {
+                order.poll()?.let { store.remove(it) }
+            }
+            store[key] = value
+            order.add(key)
+        }
+
+        ScriptableObject.putProperty(api, "put", object : BaseFunction() {
+            override fun call(cx: Context, scope: Scriptable, thisObj: Scriptable, args: Array<out Any?>): Any {
+                val key = args.getOrNull(0)?.toString() ?: return Context.getUndefinedValue()
+                putValue(key, args.getOrNull(1))
+                return Context.getUndefinedValue()
+            }
+        })
+        ScriptableObject.putProperty(api, "putMemory", object : BaseFunction() {
+            override fun call(cx: Context, scope: Scriptable, thisObj: Scriptable, args: Array<out Any?>): Any {
+                val key = args.getOrNull(0)?.toString() ?: return Context.getUndefinedValue()
+                putValue(key, args.getOrNull(1))
+                return Context.getUndefinedValue()
+            }
+        })
+        ScriptableObject.putProperty(api, "get", object : BaseFunction() {
+            override fun call(cx: Context, scope: Scriptable, thisObj: Scriptable, args: Array<out Any?>): Any {
+                val key = args.getOrNull(0)?.toString() ?: return Context.getUndefinedValue()
+                return store[key] ?: Context.getUndefinedValue()
+            }
+        })
+        ScriptableObject.putProperty(api, "getFromMemory", object : BaseFunction() {
+            override fun call(cx: Context, scope: Scriptable, thisObj: Scriptable, args: Array<out Any?>): Any {
+                val key = args.getOrNull(0)?.toString() ?: return Context.getUndefinedValue()
+                return store[key] ?: Context.getUndefinedValue()
+            }
+        })
+        val deleteFn = object : BaseFunction() {
+            override fun call(cx: Context, scope: Scriptable, thisObj: Scriptable, args: Array<out Any?>): Any {
+                val key = args.getOrNull(0)?.toString() ?: return Context.getUndefinedValue()
+                store.remove(key)
+                return Context.getUndefinedValue()
+            }
+        }
+        ScriptableObject.putProperty(api, "delete", deleteFn)
+        ScriptableObject.putProperty(api, "deleteMemory", deleteFn)
+    }
+
+    /**
+     * `org` 根对象（只暴露 `org.jsoup.Jsoup` 的**只读**解析入口）。
+     *
+     * 为什么只做 Jsoup 一层：`org.jsoup.Jsoup.parse(html)` 是书源里最常见的「在 JS 里解析 HTML」
+     * 写法（实测 `ReferenceError: "org" is not defined` 的成因）。沙箱禁用了 Java 反射，
+     * 因此这里是宿主侧写的一个小桥接，**不是**真实 Java 对象：只提供 parse / text / attr / select，
+     * 不暴露 `getClass` / 反射 / IO，返回的元素对象也只能做这几个只读调用。
+     */
+    private fun createJsoupNamespace(scope: Scriptable): NativeObject = NativeObject().also { org ->
+        org.parentScope = scope
+        ScriptableObject.putProperty(org, "jsoup", createJsoupPackage(scope))
+    }
+
+    private fun createJsoupPackage(scope: Scriptable): NativeObject = NativeObject().also { pkg ->
+        pkg.parentScope = scope
+        ScriptableObject.putProperty(pkg, "Jsoup", createJsoupFacade(scope))
+    }
+
+    private fun createJsoupFacade(scope: Scriptable): NativeObject = NativeObject().also { facade ->
+        facade.parentScope = scope
+        ScriptableObject.putProperty(facade, "parse", object : BaseFunction() {
+            override fun call(cx: Context, scope: Scriptable, thisObj: Scriptable, args: Array<out Any?>): Any {
+                val html = args.firstOrNull()?.toString() ?: return Context.getUndefinedValue()
+                return jsoupElementObject(scope, Jsoup.parse(html))
+            }
+        })
+    }
+
+    /** 把 `org.jsoup.nodes.Element` 包成 JS 可见的只读对象（只暴露安全读取与选择方法）。 */
+    private fun jsoupElementObject(scope: Scriptable, element: org.jsoup.nodes.Element): NativeObject =
+        NativeObject().also { obj ->
+            obj.parentScope = scope
+            ScriptableObject.putProperty(obj, "text", object : BaseFunction() {
+                override fun call(cx: Context, s: Scriptable, thisObj: Scriptable, args: Array<out Any?>): Any =
+                    element.text()
+            })
+            ScriptableObject.putProperty(obj, "html", object : BaseFunction() {
+                override fun call(cx: Context, s: Scriptable, thisObj: Scriptable, args: Array<out Any?>): Any =
+                    element.html()
+            })
+            ScriptableObject.putProperty(obj, "outerHtml", object : BaseFunction() {
+                override fun call(cx: Context, s: Scriptable, thisObj: Scriptable, args: Array<out Any?>): Any =
+                    element.outerHtml()
+            })
+            ScriptableObject.putProperty(obj, "attr", object : BaseFunction() {
+                override fun call(cx: Context, s: Scriptable, thisObj: Scriptable, args: Array<out Any?>): Any =
+                    element.attr(args.firstOrNull()?.toString() ?: "")
+            })
+            ScriptableObject.putProperty(obj, "select", object : BaseFunction() {
+                override fun call(cx: Context, s: Scriptable, thisObj: Scriptable, args: Array<out Any?>): Any {
+                    val css = args.firstOrNull()?.toString() ?: return cx.newArray(scope, emptyArray<Any?>())
+                    val selected = runCatching { element.select(css).toList() }.getOrDefault(emptyList())
+                    return cx.newArray(scope, selected.map { jsoupElementObject(scope, it) }.toTypedArray())
+                }
+            })
+            ScriptableObject.putProperty(obj, "selectFirst", object : BaseFunction() {
+                override fun call(cx: Context, s: Scriptable, thisObj: Scriptable, args: Array<out Any?>): Any {
+                    val css = args.firstOrNull()?.toString() ?: return Context.getUndefinedValue()
+                    val first = runCatching { element.selectFirst(css) }.getOrNull() ?: return Context.getUndefinedValue()
+                    return jsoupElementObject(scope, first)
+                }
+            })
+            ScriptableObject.putProperty(obj, "size", object : BaseFunction() {
+                override fun call(cx: Context, s: Scriptable, thisObj: Scriptable, args: Array<out Any?>): Any =
+                    element.childrenSize()
+            })
+        }
+
+    /**
+     * `Packages` 根对象：只映射 `org.jsoup`，其余命名空间**不补**（保持 ReferenceError 原貌）。
+     *
+     * 见 AGENTS.md「缺失的沙箱 API 严禁张冠李戴补别名」：拿别的实现顶替不存在的 Java 能力，
+     * 会让书源的控制流分支静默走错。所以这里宁可让 `Packages.java.io.File` 继续缺失。
+     */
+    private fun createPackagesNamespace(scope: Scriptable): NativeObject =
+        NativeObject().also { packages ->
+            packages.parentScope = scope
+            ScriptableObject.putProperty(packages, "org", createJsoupNamespace(scope))
+        }
+
+    private fun jsValueToString(context: Context, scope: Scriptable, value: Any?): String? = when (value) {
+        null, Context.getUndefinedValue() -> null
         is CharSequence -> value.toString()
         is Number, is Boolean -> value.toString()
+        // 响应对象（`java.get/post/connect` / `java.ajax` 的包装）：整段 `<js>` 直接返回它时，
+        // 语义上要拿 **body**（Legado 里 `renderObject` 会走 toString），
+        // 而 `NativeJSON.stringify` 会得到 `{}`（函数成员全被跳过）。
+        is NativeObject -> responseBodyOf(value) ?: runCatching {
+            NativeJSON.stringify(context, scope, value, null, null).toString()
+        }.getOrNull() ?: value.toString()
         else -> runCatching {
             NativeJSON.stringify(context, scope, value, null, null).toString()
         }.getOrNull() ?: value.toString()
+    }
+
+    /** 响应对象里挂着的原始 body（非响应对象返回 null）。 */
+    private fun responseBodyOf(obj: NativeObject): String? {
+        val marker = ScriptableObject.getProperty(obj, "__legadoResponseBody")
+        return if (marker is String) marker else null
     }
 
     private fun createSourceBridge(
@@ -598,7 +774,7 @@ class JsSandbox(private val runner: RuleRunner? = null) {
             }
         })
 
-        // java.post(url, body, headers)
+        // java.post(url, body, headers) —— 返回 Legado 的响应对象（Jsoup Connection.Response 语义）
         ScriptableObject.putProperty(api, "post", object : BaseFunction() {
             override fun call(cx: Context, scope: Scriptable, thisObj: Scriptable, args: Array<out Any?>): Any {
                 val url = args.getOrNull(0)?.toString() ?: return ""
@@ -609,14 +785,15 @@ class JsSandbox(private val runner: RuleRunner? = null) {
                 // 且该异常位于归一化 try/catch 之外 ⇒ 桥接静默返回 null。
                 val fullUrl = "$url,${buildUrlOptionsJson("POST", body, headers)}"
                 return try {
-                    runner?.fetch(fullUrl, execContext?.sourceId, execContext?.database) ?: ""
+                    val fetched = runner?.fetchDetailed(fullUrl, execContext?.sourceId, execContext?.database)
+                    if (fetched == null) "" else jsResponseObject(scope, fetched)
                 } catch (error: Throwable) {
                     throw normalizeScriptThrowable(error)
                 }
             }
         })
 
-        // java.get(url[, headers]) —— HTTP GET
+        // java.get(url[, headers]) —— HTTP GET，返回响应对象（`java.get(url)` 也可当字符串用）
         // 注意：此方法**不能**再被同名属性覆盖（历史上 748 行的 session store 曾把
         // 它整个顶掉，导致 java.get 静默失效、永远返回 session 值或 undefined）。
         // 两种语义改为在同一函数内按参数形态分派：http(s) 开头视为 URL 请求，
@@ -632,7 +809,8 @@ class JsSandbox(private val runner: RuleRunner? = null) {
                 val headers = args.getOrNull(1)?.let { parseJsMapOrJson(it) } ?: emptyMap()
                 val fullUrl = "$first,${buildUrlOptionsJson("GET", null, headers)}"
                 return try {
-                    runner?.fetch(fullUrl, execContext?.sourceId, execContext?.database) ?: ""
+                    val fetched = runner?.fetchDetailed(fullUrl, execContext?.sourceId, execContext?.database)
+                    if (fetched == null) "" else jsResponseObject(scope, fetched)
                 } catch (error: Throwable) {
                     throw normalizeScriptThrowable(error)
                 }
@@ -983,12 +1161,13 @@ class JsSandbox(private val runner: RuleRunner? = null) {
             }
         })
 
-        // java.connect(url) —— 仅建连探测，返回空串即视为可达；失败抛错（与 Legado 语义一致）。
+        // java.connect(url) —— Legado 返回 StrResponse 对象（.body()/.headers()/.code()/.url()，可当字符串用）
         ScriptableObject.putProperty(api, "connect", object : BaseFunction() {
             override fun call(cx: Context, scope: Scriptable, thisObj: Scriptable, args: Array<out Any?>): Any {
                 val url = args.firstOrNull()?.toString() ?: return ""
                 return try {
-                    runner?.fetch(url, execContext?.sourceId, execContext?.database) ?: ""
+                    val fetched = runner?.fetchDetailed(url, execContext?.sourceId, execContext?.database)
+                    if (fetched == null) "" else jsResponseObject(scope, fetched)
                 } catch (error: Throwable) {
                     throw normalizeScriptThrowable(error)
                 }
@@ -1008,6 +1187,75 @@ class JsSandbox(private val runner: RuleRunner? = null) {
         }
         ScriptableObject.putProperty(api, "getElements", getElementsFn)
         ScriptableObject.putProperty(api, "getElement", getElementsFn)
+    }
+
+    /**
+     * 把一次抓取包装成 Legado 书源 JS 期望的**响应对象**（Jsoup `Connection.Response` / `StrResponse` 语义）。
+     *
+     * 为什么必须包对象而不是返回字符串（实测生产报错）：
+     * - `TypeError: Cannot find function headers in object <!DOCTYPE html>…` —— 书源写
+     *   `java.get(url).headers()`，而旧实现把 body 字符串直接返给 JS ⇒ 字符串上没有 `headers`；
+     * - 书源普遍还写 `.body()`、`.statusCode()`、`.code()`、`.cookies()`、`.url()`。
+     *
+     * 兼容性：同时提供 `toString()` / `valueOf()` 返回 body，老书源把返回值直接当字符串拼接
+     * （`java.get(url) + ''`、`java.post(...).length`）行为不变。
+     */
+    private fun jsResponseObject(scope: Scriptable, fetched: RuleRunner.FetchedResponse): NativeObject {
+        val obj = NativeObject()
+        obj.parentScope = scope
+        val headersObj = NativeObject().also { headers ->
+            headers.parentScope = scope
+            fetched.headers.forEach { (name, value) ->
+                ScriptableObject.putProperty(headers, name, value)
+                // 响应头大小写不敏感：`Content-Type` 与 `content-type` 都要能取到
+                if (name.isNotEmpty()) {
+                    val lower = name.lowercase()
+                    if (lower != name) ScriptableObject.putProperty(headers, lower, value)
+                }
+            }
+        }
+        ScriptableObject.putProperty(obj, "body", object : BaseFunction() {
+            override fun call(cx: Context, s: Scriptable, thisObj: Scriptable, args: Array<out Any?>): Any = fetched.body
+        })
+        ScriptableObject.putProperty(obj, "string", object : BaseFunction() {
+            override fun call(cx: Context, s: Scriptable, thisObj: Scriptable, args: Array<out Any?>): Any = fetched.body
+        })
+        ScriptableObject.putProperty(obj, "headers", object : BaseFunction() {
+            override fun call(cx: Context, s: Scriptable, thisObj: Scriptable, args: Array<out Any?>): Any = headersObj
+        })
+        ScriptableObject.putProperty(obj, "statusCode", object : BaseFunction() {
+            override fun call(cx: Context, s: Scriptable, thisObj: Scriptable, args: Array<out Any?>): Any = fetched.statusCode
+        })
+        ScriptableObject.putProperty(obj, "code", object : BaseFunction() {
+            override fun call(cx: Context, s: Scriptable, thisObj: Scriptable, args: Array<out Any?>): Any = fetched.statusCode
+        })
+        ScriptableObject.putProperty(obj, "url", object : BaseFunction() {
+            override fun call(cx: Context, s: Scriptable, thisObj: Scriptable, args: Array<out Any?>): Any = fetched.url
+        })
+        ScriptableObject.putProperty(obj, "isSuccessful", object : BaseFunction() {
+            override fun call(cx: Context, s: Scriptable, thisObj: Scriptable, args: Array<out Any?>): Any =
+                fetched.statusCode in 200..299
+        })
+        ScriptableObject.putProperty(obj, "cookies", object : BaseFunction() {
+            override fun call(cx: Context, s: Scriptable, thisObj: Scriptable, args: Array<out Any?>): Any =
+                toJsValue(parseCookieString(setCookieOf(fetched)), scope) ?: NativeObject()
+        })
+        // 兼容「把返回值直接当字符串/数字用」（老书源写法）；JS 的 String(obj) 会走 toString
+        ScriptableObject.putProperty(obj, "toString", object : BaseFunction() {
+            override fun call(cx: Context, s: Scriptable, thisObj: Scriptable, args: Array<out Any?>): Any = fetched.body
+        })
+        ScriptableObject.putProperty(obj, "valueOf", object : BaseFunction() {
+            override fun call(cx: Context, s: Scriptable, thisObj: Scriptable, args: Array<out Any?>): Any = fetched.body
+        })
+        // 宿主侧取正文的标记（`jsValueToString` 用它避免 stringify 成 `{}`）
+        ScriptableObject.putProperty(obj, "__legadoResponseBody", fetched.body)
+        return obj
+    }
+
+    /** 取下 Set-Cookie 里 `name=value; Path=/` 的第一个 cookie 对（`cookies()` 的简化语义）。 */
+    private fun setCookieOf(fetched: RuleRunner.FetchedResponse): String {
+        val raw = fetched.headers.entries.firstOrNull { it.key.equals("set-cookie", true) }?.value ?: return ""
+        return raw.substringBefore(';')
     }
 
     /** 中文数字转整数，覆盖「一」到「九百九十九」以及「十/十一/二十」等常见章节写法。 */

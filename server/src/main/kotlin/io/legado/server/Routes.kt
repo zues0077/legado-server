@@ -403,6 +403,47 @@ fun Route.apiRoutes(
                 )
             )
         }
+        /**
+         * 书源「搜索规则体检」：对每个书源跑一次**真实搜索**，按结果分类（`OK` / `EMPTY` / `FAILED`）。
+         *
+         * 与 [health-check] 的分工：后者只发一个测活 GET（站点通不通），
+         * 前者回答用户真正关心的问题——**「这个源搜得到书吗、搜不到是为什么」**。
+         *
+         * 只读（不写库、不改书源），因此鉴权与 `health-check` 一致：`requireSession(call)` 不强制 CSRF。
+         */
+        post("/sources/hub-check") {
+            if (auth.requireSession(call) == null) return@post
+            val req = runCatching { call.receive<HubCheckRequest>() }.getOrElse { HubCheckRequest() }
+            val keyword = req.keyword.ifBlank { "我的" }
+            val timeoutMs = req.timeoutMs.coerceIn(1000L, HUB_CHECK_MAX_TIMEOUT_MS)
+            val allSources = database.listSources(null)
+            val targetSources = if (!req.ids.isNullOrEmpty()) {
+                val idSet = req.ids.toSet()
+                allSources.filter { it.id in idSet }
+            } else {
+                allSources
+            }
+            val checkedAt = System.currentTimeMillis()
+            val results = boundedConcurrentMap(targetSources, sourceSearchConcurrency()) { summary ->
+                hubCheckOneSource(runner, database, summary, keyword, timeoutMs)
+            }
+            call.application.log.info(
+                "source hub-check: total={}, ok={}, empty={}, failed={}, keyword={}",
+                results.size,
+                results.count { it.status == "OK" },
+                results.count { it.status == "EMPTY" },
+                results.count { it.status == "FAILED" },
+                keyword,
+            )
+            call.respond(
+                HubCheckResponse(
+                    total = results.size,
+                    checkedAt = checkedAt,
+                    keyword = keyword,
+                    results = results,
+                )
+            )
+        }
         get("/sources/export") {
             if (auth.requireSession(call) == null) return@get
             call.respondText(
@@ -3184,7 +3225,12 @@ private const val SEARCH_TIMEOUT_MS = 30_000L
 private suspend fun readableSearchResults(runner: RuleRunner, sourceJson: String, keyword: String): List<SearchResult> =
     searchSourceOutcome(runner, sourceJson, keyword).results
 
-internal data class SearchSourceOutcome(val results: List<SearchResult>, val failed: Boolean)
+internal data class SearchSourceOutcome(
+    val results: List<SearchResult>,
+    val failed: Boolean,
+    /** 失败原因（成功路径为 null）。搜索流式计数只用 `failed`，诊断接口用这条做分类。 */
+    val error: Throwable? = null,
+)
 
 internal class SearchStreamCounters(private val totalSources: Int) {
     private val completed = AtomicInteger()
@@ -3217,12 +3263,17 @@ internal class SearchStreamCounters(private val totalSources: Int) {
     )
 }
 
-internal suspend fun searchSourceOutcome(runner: RuleRunner, sourceJson: String, keyword: String): SearchSourceOutcome {
+internal suspend fun searchSourceOutcome(
+    runner: RuleRunner,
+    sourceJson: String,
+    keyword: String,
+    timeoutMs: Long = SEARCH_TIMEOUT_MS,
+): SearchSourceOutcome {
     val results = try {
-        withTimeout(SEARCH_TIMEOUT_MS) { withContext(Dispatchers.IO) { runner.search(sourceJson, keyword) } }
+        withTimeout(timeoutMs.coerceAtLeast(1000L)) { withContext(Dispatchers.IO) { runner.search(sourceJson, keyword) } }
     } catch (error: Throwable) {
         if (error is CancellationException) throw error
-        return SearchSourceOutcome(emptyList(), failed = true)
+        return SearchSourceOutcome(emptyList(), failed = true, error = error)
     }
     return SearchSourceOutcome(results, failed = false)
 }
@@ -3756,4 +3807,143 @@ internal fun bookshelfWithMediaCache(
             BookKind.LOCAL -> item
         }
     }
+}
+
+
+// ---------------------------------------------------------------------------
+// 书源搜索体检（`POST /api/sources/hub-check`）
+// ---------------------------------------------------------------------------
+
+/** 搜索体检的单源超时上限（避免一次请求把整批书源挂住几分钟）。 */
+internal const val HUB_CHECK_MAX_TIMEOUT_MS = 60_000L
+
+/** 诊断错误摘要的最大长度（过长会把响应体撑爆、也没人看）。 */
+internal const val HUB_CHECK_ERROR_MAX_CHARS = 300
+
+/**
+ * 对单个书源跑一次搜索体检，返回分类结果。
+ *
+ * 三态语义与生产实测口径一致：
+ * - `OK`：搜到书（`count > 0`）；
+ * - `EMPTY`：跑通但 0 结果（**不抛错**，多半是规则/站点改版）；
+ * - `FAILED`：抛错，附分类与截断后的错误摘要。
+ */
+internal suspend fun hubCheckOneSource(
+    runner: RuleRunner,
+    database: Database?,
+    summary: SourceSummary,
+    keyword: String,
+    timeoutMs: Long,
+): HubCheckItem {
+    val record = database?.getSource(summary.id)
+    if (record == null) {
+        return HubCheckItem(
+            id = summary.id,
+            name = summary.name,
+            url = summary.url,
+            status = "FAILED",
+            category = "other",
+            error = "书源记录不存在",
+        )
+    }
+    val startedNs = System.nanoTime()
+    val outcome = searchSourceOutcome(runner, record.json, keyword, timeoutMs)
+    val latencyMs = (System.nanoTime() - startedNs) / 1_000_000
+    return when {
+        outcome.results.isNotEmpty() -> HubCheckItem(
+            id = summary.id,
+            name = summary.name,
+            url = summary.url,
+            status = "OK",
+            latencyMs = latencyMs,
+            resultCount = outcome.results.size,
+        )
+        outcome.failed -> {
+            val error = outcome.error
+            HubCheckItem(
+                id = summary.id,
+                name = summary.name,
+                url = summary.url,
+                status = "FAILED",
+                category = classifyHubCheckError(error),
+                error = error?.let(::summarizeHubCheckError),
+                latencyMs = latencyMs,
+                resultCount = 0,
+            )
+        }
+        else -> HubCheckItem(
+            id = summary.id,
+            name = summary.name,
+            url = summary.url,
+            status = "EMPTY",
+            latencyMs = latencyMs,
+            resultCount = 0,
+        )
+    }
+}
+
+/**
+ * 把搜索失败的异常归类 —— **纯函数**（便于单测，见 `HubCheckRouteTest`）。
+ *
+ * 分类对齐生产实测的 224 条 ERR 分布（顺序即优先级：先判更具体的成因）：
+ *
+ * | category | 判据（`error.message` / 异常类型） | 实测占比 |
+ * | :--- | :--- | :--- |
+ * | `network` | 超时/握手/DNS/连接重置/证书 | 68 |
+ * | `ssrf` | 拒绝访问内网 | 12 |
+ * | `http_5xx` / `http_4xx` | `上游返回 HTTP 5xx/4xx` | 9 / 36 |
+ * | `url_option` | URL/选项未解析（`{{…}}` 残留、URL 格式无效） | 33 |
+ * | `js_error` | JS 沙箱报错（TypeError/ReferenceError/SyntaxError/`searchUrl JS`） | 35 |
+ * | `parse_query` | 选择器/JSONPath 解析失败（SelectorParseException 等） | 21 |
+ * | `json` | JSON 结构不符（`is not a JsonObject`） | 3 |
+ * | `other` | 其它 | 7 |
+ *
+ * 判据刻意只看 `message`/异常类型、不看堆栈 —— 调用方拿到的是 JS 侧抛出的 Error，
+ * 包装层已把真实原因写进 message（见 `normalizeScriptThrowable`）。
+ */
+internal fun classifyHubCheckError(error: Throwable?): String {
+    if (error == null) return "other"
+    val message = (error.message ?: "").lowercase()
+    val typeName = error.javaClass.simpleName.lowercase()
+    return when {
+        // 1) 安全拦截：SSRF/内网（NetworkSecurity 抛 IllegalArgumentException，消息即判据）
+        message.contains("拒绝访问内网") || message.contains("安全校验未通过") -> "ssrf"
+        // 2) 网络类（超时/握手/解析/连接重置/证书）—— 环境问题，不是规则问题
+        message.contains("timeout") || message.contains("timed out") ||
+            message.contains("sslhandshake") || message.contains("sslhandshakeexception") ||
+            message.contains("unknownhost") || message.contains("无法解析 书源 域名") ||
+            message.contains("connection reset") ||
+            (message.contains("connect") && message.contains("refused")) ||
+            message.contains("certificate") || message.contains("pkix") ||
+            typeName.contains("timeout") || typeName.contains("ssl") ||
+            typeName.contains("unknownhost") || typeName.contains("connect") -> "network"
+        // 3) 上游 HTTP 状态（站点侧 4xx/5xx，规则没问题）
+        Regex("http\\s*(5\\d\\d)").containsMatchIn(message) -> "http_5xx"
+        Regex("http\\s*(4\\d\\d)").containsMatchIn(message) -> "http_4xx"
+        // 4) URL/选项/模板未解析
+        message.contains("url 格式无效") || message.contains("url 解析失败") ||
+            message.contains("未解析变量") || message.contains("重定向") -> "url_option"
+        // 5) JSON 结构不符（JsonLiteral / 期望对象拿到标量）
+        message.contains("jsonliteral") || message.contains("is not a jsonobject") ||
+            message.contains("must not be empty") -> "json"
+        // 6) JS 沙箱报错（含 JS 书源入口）
+        message.startsWith("typeerror") || message.contains("referenceerror") ||
+            message.contains("syntaxerror") || message.contains("is not defined") ||
+            message.contains("cannot find function") || message.contains("invalid flag") ||
+            message.contains("searchurl js") || message.contains("exploreurl js") ||
+            message.contains("不能调用") || typeName.contains("script") -> "js_error"
+        // 7) 解析/选择器（Jsoup SelectorParseException、JSONPath 解析失败等）
+        message.contains("selectorparseexception") || message.contains("could not parse query") ||
+            message.contains("选择器") || message.contains("jsonpath") ||
+            message.contains("invalid path") || message.contains("parse") -> "parse_query"
+        else -> "other"
+    }
+}
+
+/** 把错误摘要截断到 [HUB_CHECK_ERROR_MAX_CHARS] 字符（单行化，避免响应体里出现大段堆栈）。 */
+internal fun summarizeHubCheckError(error: Throwable): String {
+    val raw = (error.message?.takeIf { it.isNotBlank() } ?: error.javaClass.simpleName)
+        .replace(Regex("\\s+"), " ")
+        .trim()
+    return if (raw.length <= HUB_CHECK_ERROR_MAX_CHARS) raw else raw.take(HUB_CHECK_ERROR_MAX_CHARS - 1) + "…"
 }

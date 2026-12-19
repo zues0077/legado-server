@@ -322,6 +322,7 @@ AI 与人类协作时必须明确当前达到的完成度阶梯，严禁混淆�
 | PROPOSAL-035 | 大规模书源搜索范围选择器（多分组与多书源） | [`docs/proposals/PROPOSAL-035-large-source-search-scope-picker.md`](docs/proposals/PROPOSAL-035-large-source-search-scope-picker.md) | Accepted |
 | PROPOSAL-036 | 订阅源入库与打开、规则订阅、一键导入协议（对齐开源阅读「订阅」页，Issue #88） | [`docs/proposals/PROPOSAL-036-rss-sources-rule-subscriptions-and-online-import.md`](docs/proposals/PROPOSAL-036-rss-sources-rule-subscriptions-and-online-import.md) | Implemented（待用户验收） |
 | PROPOSAL-038 | 书架大列表渲染性能优化（Issue #103，方案 B：页码分页 48 本/页 + 两侧悬浮翻页钮 + 末尾「加载更多（剩余 X 本）」按钮 + 封面 `loading="lazy"`；`content-visibility` 经复审实测否决，后端零改） | [`docs/proposals/PROPOSAL-038-bookshelf-large-list-performance.md`](docs/proposals/PROPOSAL-038-bookshelf-large-list-performance.md) | Accepted |
+| PROPOSAL-040 | 书源规则执行引擎 Legado 语义补齐（URL 选项宽容解析 / `{{…}}` 走沙箱 / 选择器并集·前缀·负下标 / JS 响应对象与 `cache`·`org` 桥接 / JSON 安全降级）＋ 新增 `POST /api/sources/hub-check` 搜索规则体检（OK·EMPTY·FAILED 三态 + 错误分类） | [`docs/proposals/PROPOSAL-040-legado-rule-engine-compat-and-hub-check.md`](docs/proposals/PROPOSAL-040-legado-rule-engine-compat-and-hub-check.md) | Draft（本地改动，未编译验证） |
 
 ### 架构决策记录 (ADR)
 | 编号 | 决策标题 | 关联文档 | 状态 |

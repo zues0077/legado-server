@@ -1221,6 +1221,49 @@ object SourceGroupFilter {
     const val UNGROUPED = "__ungrouped__"
 }
 
+/**
+ * 书源「搜索规则体检」（`POST /api/sources/hub-check`）的请求体。
+ *
+ * 与 [SourceHealthCheckRequest]（探活：只发一个 GET 看能否连通）互补——
+ * 这里跑**真实搜索规则**（`searchSourceOutcome`），回答「搜得到书吗」而不是「站点活着吗」。
+ *
+ * @param ids 只体检这些书源 id；null/空 ⇒ 全部书源
+ * @param keyword 诊断用关键词（默认「我的」，与生产实测口径一致）
+ * @param timeoutMs 单个书源超时（毫秒）
+ */
+@Serializable
+data class HubCheckRequest(
+    val ids: List<String>? = null,
+    val keyword: String = "我的",
+    val timeoutMs: Long = 30000L,
+)
+
+/**
+ * 单个书源的搜索体检结果。
+ *
+ * `status` 三态：`OK`（有结果）/ `EMPTY`（跑通但 0 结果）/ `FAILED`（抛错）。
+ * `category` 只在 FAILED 时给出（见 [classifyHubCheckError]）。
+ */
+@Serializable
+data class HubCheckItem(
+    val id: String,
+    val name: String,
+    val url: String,
+    val status: String, // "OK" | "EMPTY" | "FAILED"
+    val category: String? = null,
+    val error: String? = null,
+    val latencyMs: Long = 0L,
+    val resultCount: Int = 0,
+)
+
+@Serializable
+data class HubCheckResponse(
+    val total: Int,
+    val checkedAt: Long,
+    val keyword: String,
+    val results: List<HubCheckItem>,
+)
+
 @Serializable
 data class SourceHealthCheckRequest(
     val ids: List<String>? = null,
