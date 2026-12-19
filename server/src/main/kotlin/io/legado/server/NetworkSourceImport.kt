@@ -299,7 +299,8 @@ class NetworkSourceImport(
                     // 这里复用全项目唯一的宽容编码实现（与 RuleRunner / WebViewProxy 同源）。
                     val next = runCatching { uri.resolve(encodeIllegalUrlChars(location.trim())) }.getOrNull()
                         ?: throw NetworkImportException("import_upstream_failed", "上游重定向地址无法解析")
-                    uri = parseTarget(next.toString())
+                    // 重定向地址由上游返回，不属于用户可控首跳；严格拦内网，防第三方借重定向探测内网。
+                    uri = parseTarget(next.toString(), allowIntranet = false)
                     return@repeat
                 }
                 if (response.statusCode() !in 200..299) {
@@ -313,8 +314,13 @@ class NetworkSourceImport(
         throw NetworkImportException("import_upstream_failed", "重定向次数超过限制")
     }
 
-    /** 解析并校验目标地址：非 HTTP(S) 直接拒；内网/环回/链路本地地址由 [NetworkSecurity] 拦下（防 SSRF）。 */
-    private fun parseTarget(raw: String): URI {
+    /**
+     * 解析并校验目标地址：非 HTTP(S) 直接拒；内网/环回/链路本地地址由 [NetworkSecurity] 拦下（防 SSRF）。
+     *
+     * [allowIntranet] 仅对「用户主动填写的首跳地址」为 true（放行内网订阅/书源）；
+     * 上游返回的重定向必须显式传 false，继续拦截内网，避免第三方借重定向探测内网。
+     */
+    private fun parseTarget(raw: String, allowIntranet: Boolean = true): URI {
         val trimmed = raw.trim()
         // 与 RuleRunner.parseUri 同源：先按原样解析，失败再对非法字符做宽容编码
         // （用户粘贴的地址里带中文或空格是常事，不该直接判「地址格式无效」）。
@@ -325,7 +331,7 @@ class NetworkSourceImport(
             throw NetworkImportException("import_url_scheme", "仅支持 HTTP(S) 地址")
         }
         try {
-            NetworkSecurity.resolveAndValidateSafeHttpTarget(uri, "书源")
+            NetworkSecurity.resolveAndValidateSafeHttpTarget(uri, "书源", allowIntranet)
         } catch (error: IllegalArgumentException) {
             throw NetworkImportException("import_target_blocked", error.message ?: "该地址不被允许访问")
         }

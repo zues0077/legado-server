@@ -58,4 +58,21 @@ class NetworkSecurityTest {
         NetworkSecurity.resolveAndValidateSafeHttpTarget(uri)
         assertEquals(1, NetworkSecurity.cacheSize())
     }
+
+    @Test
+    fun `allowIntranet permits private addresses but still rejects invalid schemes`() {
+        // 「用户主动填写的首跳」放行内网：这些地址默认会被拦，显式放行后应通过。
+        // 用保留地址做夹具，避免与任何真实内网环境耦合。
+        for (uriStr in listOf(
+            "http://127.0.0.1:8736/filter.json",
+            "http://10.0.0.1/source.json",
+            "http://192.0.2.1/source.json",
+        )) {
+            NetworkSecurity.resolveAndValidateSafeHttpTarget(URI(uriStr), "书源", allowIntranet = true)
+        }
+        // 放行内网不等于关掉全部校验：非 HTTP(S) 仍必须拒绝。
+        assertThrows(IllegalArgumentException::class.java) {
+            NetworkSecurity.resolveAndValidateSafeHttpTarget(URI("file:///etc/passwd"), "书源", allowIntranet = true)
+        }
+    }
 }

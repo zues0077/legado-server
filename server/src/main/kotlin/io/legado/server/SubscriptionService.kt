@@ -89,7 +89,7 @@ class SubscriptionService(
     private fun download(url: String): String {
         fetcher?.let { return it(url) }
         var uri = URI(url)
-        validate(uri)
+        validate(uri, allowIntranet = true)
         repeat(MAX_REDIRECTS + 1) {
             val response = client.send(
                 HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(30)).header("User-Agent", "LegadoServer/0.1").GET().build(),
@@ -97,8 +97,9 @@ class SubscriptionService(
             )
             response.body().use { body ->
                 if (response.statusCode() in 300..399) {
+                    // 重定向地址由订阅源返回，严格拦内网，防第三方借重定向探测内网。
                     uri = uri.resolve(response.headers().firstValue("location").orElseThrow { IllegalArgumentException("订阅重定向缺少地址") })
-                    validate(uri)
+                    validate(uri, allowIntranet = false)
                     return@repeat
                 }
                 require(response.statusCode() in 200..299) { "订阅上游返回 HTTP ${response.statusCode()}" }
@@ -108,8 +109,8 @@ class SubscriptionService(
         throw IllegalArgumentException("订阅重定向次数超过限制")
     }
 
-    private fun validate(uri: URI) {
-        NetworkSecurity.resolveAndValidateSafeHttpTarget(uri, "订阅")
+    private fun validate(uri: URI, allowIntranet: Boolean) {
+        NetworkSecurity.resolveAndValidateSafeHttpTarget(uri, "订阅", allowIntranet)
     }
 
     private fun sha256(value: String) = MessageDigest.getInstance("SHA-256").digest(value.toByteArray()).joinToString("") { "%02x".format(it) }
