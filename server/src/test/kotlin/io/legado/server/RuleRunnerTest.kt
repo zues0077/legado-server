@@ -345,4 +345,32 @@ class RuleRunnerTest {
         val chapters = runner.chapters(source, "https://source.example/toc")
         assertEquals(0, chapters.size)
     }
+
+    @Test
+    fun `chapters executes url trailing js to sign the request like fanqie`() {
+        // 番茄·听书的目录地址形如 url@js:fqBind(java,source);result=fqExplore(result)
+        // 尾部 @js: 会调用 jsLib 里的签名函数把 result 改写成带签名 query 的地址。
+        // web 端此前不执行这段，整串被当 URL 请求 ⇒ 上游返回空 ⇒ 0 章。
+        val source = """{
+            "bookSourceUrl":"https://source.example",
+            "bookSourceName":"签名测试源",
+            "jsLib":"function fqBind(j,s){} function fqExplore(path){ return path+'&signed=1'; }",
+            "ruleToc":{"chapterList":"$.chapters","chapterName":"$.title","chapterUrl":"$.url"}
+        }"""
+        val requested = mutableListOf<String>()
+        val runner = RuleRunner { url ->
+            requested.add(url)
+            """{"chapters":[{"title":"第一章","url":"/chapters/1"}]}"""
+        }
+        val tocUrl = "https://source.example/toc?book_id=123@js:fqBind(java,source);result=fqExplore(result)"
+
+        val chapters = runner.chapters(source, tocUrl)
+
+        assertEquals(1, chapters.size)
+        assertEquals("第一章", chapters.single().title)
+        // 核心断言：@js: 被执行，请求 URL 已被 fqExplore 改写；且原文 @js: 不再残留在 URL 里。
+        assertEquals(1, requested.size)
+        assertTrue("请求 URL 应被签名: ${requested.first()}", requested.first().contains("book_id=123&signed=1"))
+        assertTrue("请求 URL 不应残留 @js: ${requested.first()}", !requested.first().contains("@js:"))
+    }
 }

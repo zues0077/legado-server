@@ -427,7 +427,7 @@ class RuleRunner(
             body = dataPayload
             baseDoc = NodeValue.json(dataPayload)
         } else {
-            val (url, options) = splitUrlOptions(bookUrl)
+            val (url, options) = splitUrlOptions(resolveUrlJs(bookUrl))
             val mergedOptions = mergeOptions(parseSourceHeaders(source, sourceUrl), options)
             body = fetchUrl(url, mergedOptions, null, sourceUrl, database)
             baseDoc = NodeValue.document(body)
@@ -470,7 +470,7 @@ class RuleRunner(
                 body = dataPayload
                 chapterNodes = jsListNodes(NodeValue.json(dataPayload), listRule, body, tocUrl)
             } else {
-                val (url, options) = splitUrlOptions(tocUrl)
+                val (url, options) = splitUrlOptions(resolveUrlJs(tocUrl))
                 val mergedOptions = mergeOptions(parseSourceHeaders(source, sourceUrl), options)
                 body = fetchUrl(url, mergedOptions, null, sourceUrl, database)
                 val baseDoc = NodeValue.document(body)
@@ -1143,6 +1143,46 @@ class RuleRunner(
             if (urlPart.isEmpty()) return value to null
             return urlPart to optionsFromJson(optionsObject)
         }
+    }
+
+    /**
+     * 执行 Legado「URL 尾部附加 JS」：`url@js:代码`。
+     *
+     * 番茄·听书等源用它给目录 URL 加设备签名：`url@js:fqBind(java,source);result=fqExplore(result)`，
+     * 脚本把 result 改写成带签名 query + `,{headers}` 的地址。语义对齐 Legado
+     * AnalyzeUrlCore.analyzeJs：marker 前的 URL 作为 result 初值，脚本返回值
+     * （或末尾对 result 的赋值，见 JsSandbox.eval）即新 URL。
+     *
+     * web 端此前不识别这段后缀，整串（含 @js:...）被当 HTTP URL 请求，签名缺失 ⇒
+     * 上游返回错误 JSON ⇒ 目录 0 章。调用点都在 withSourceContext 内，eval 用 threadContext。
+     * 失败一律回退原 URL，保持静默降级风格（lastError 供排障）。
+     */
+    private fun resolveUrlJs(rawUrl: String): String {
+        var marker = -1
+        var quote: Char? = null
+        var escaped = false
+        var i = 0
+        while (i < rawUrl.length) {
+            val ch = rawUrl[i]
+            if (quote != null) {
+                when {
+                    escaped -> escaped = false
+                    ch == '\\' -> escaped = true
+                    ch == quote -> quote = null
+                }
+                i++
+                continue
+            }
+            if (ch == '\'' || ch == '"') { quote = ch; i++; continue }
+            if (ch == '@' && rawUrl.startsWith("@js:", i)) { marker = i; break }
+            i++
+        }
+        if (marker <= 0) return rawUrl
+        val prefix = rawUrl.substring(0, marker)
+        val jsCode = rawUrl.substring(marker + 4).trim()
+        if (jsCode.isBlank()) return rawUrl
+        return runCatching { jsSandbox.eval(jsCode, mapOf("result" to prefix)) }
+            .getOrNull()?.takeIf { it.isNotBlank() } ?: rawUrl
     }
 
     private fun optionsFromJson(options: JsonObject): UrlOptions {

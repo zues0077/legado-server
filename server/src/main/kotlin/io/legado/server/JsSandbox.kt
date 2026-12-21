@@ -1380,6 +1380,16 @@ class JsSandbox(private val runner: RuleRunner? = null) {
         is Map<*, *> -> NativeObject().also { obj ->
             obj.parentScope = scope
             value.forEach { (k, v) -> if (k is String) ScriptableObject.putProperty(obj, k, toJsValue(v, scope)) }
+            // Legado 书源惯例：JSON 条目在 JS 里既可按属性访问(result.book_id)，也可按 Map 访问(result.get("book_id"))。
+            // 服务端沙箱把 Map 转成 NativeObject 后原型没有 get()，导致 result.get(...) 抛错并被静默吞掉，
+            // 进而回退成整条 Map 的 toString（{k=v} 乱码）。这里补一个安全的 get 方法对齐 Legado 语义。
+            ScriptableObject.putProperty(obj, "get", object : BaseFunction() {
+                override fun call(cx: Context, s: Scriptable, thisObj: Scriptable, args: Array<out Any?>): Any {
+                    val k = args.firstOrNull()?.toString() ?: return Context.getUndefinedValue()
+                    val got = value.entries.firstOrNull { it.key?.toString() == k }?.value
+                    return toJsValue(got, scope) ?: Context.getUndefinedValue()
+                }
+            })
         }
         is List<*> -> Context.getCurrentContext().newArray(scope, value.map { toJsValue(it, scope) }.toTypedArray())
         else -> Context.javaToJS(value, scope)

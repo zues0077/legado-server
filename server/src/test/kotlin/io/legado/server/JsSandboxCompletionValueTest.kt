@@ -341,4 +341,27 @@ class JsSandboxCompletionValueTest {
 
         assertTrue("应保留正文段落，实际='${content.content}'", content.content.contains("真正的正文"))
     }
+
+    // --- 9. JSON 条目 Map 的 get() 方法（番茄发现 bookUrl 兼容）---
+
+    @Test
+    fun `bound map result supports Map-style get(key)`() {
+        // Legado 书源惯例 result.get("key")：服务端沙箱把 JSON 条目 Map 转成 NativeObject，
+        // 必须补 get() 方法，否则抛 TypeError 被吞，进而回退成 Map.toString()。
+        val obj: Any = mapOf("book_id" to "7457761202035248152", "book_name" to "测试书")
+        val out = evalRule(null, "result.get('book_id') + '|' + result.get('book_name')", obj)
+        assertEquals("7457761202035248152|测试书", out)
+    }
+
+    @Test
+    fun `explore bookUrl js rule using result get builds url not map toString`() {
+        // 复刻番茄·听书发现规则的 bookUrl 形态：无前缀 <js> + result.get("book_id") 拼 URL。
+        // 修复前：result.get 抛错→回退成 {book_id=..., book_name=...} 乱码；修复后应拼出正确 URL。
+        val entryMap: Any = mapOf("book_id" to "7457761202035248152", "book_name" to "情迷夜色")
+        val entryText = """{"book_id":"7457761202035248152","book_name":"情迷夜色"}"""
+        val rule = """<js>"https://api.example/directory?book_id="+result.get("book_id")</js>"""
+        // 真实发现路径里 intermediate 是已解析的 Map（RuleRunner.kt:1985-1986），不是字符串。
+        val out = NodeValue.json(entryMap).value(rule, sandbox(), entryText, "https://api.example")
+        assertEquals("https://api.example/directory?book_id=7457761202035248152", out)
+    }
 }
